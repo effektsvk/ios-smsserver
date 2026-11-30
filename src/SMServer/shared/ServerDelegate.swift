@@ -661,6 +661,10 @@ class ServerDelegate {
 			decorated["destination_caller_id"] = NSNull()
 		}
 
+		if decorated["thread_originator_guid"] == nil {
+			decorated["thread_originator_guid"] = NSNull()
+		}
+
 		return decorated
 	}
 
