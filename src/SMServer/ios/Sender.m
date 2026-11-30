@@ -148,23 +148,29 @@ static BOOL SMSBoolResult(id result) {
 }
 
 - (NSDictionary *)sendText:(NSString *)body subject:(NSString *)subject toAddress:(NSString *)address from:(NSString *)from attachments:(NSArray *)paths {
+	return [self sendText:body subject:subject toAddress:address from:from attachments:paths replyTo:nil];
+}
+
+- (NSDictionary *)sendText:(NSString *)body subject:(NSString *)subject toAddress:(NSString *)address from:(NSString *)from attachments:(NSArray *)paths replyTo:(NSString *)replyTo {
 	NSMutableArray *files = [NSMutableArray array];
 	for (id path in paths ?: @[]) {
 		if ([path isKindOfClass:[NSString class]]) [files addObject:path];
 	}
 	NSMutableDictionary *args = [NSMutableDictionary dictionaryWithDictionary:@{@"body": body ?: @"", @"subject": subject ?: @"", @"address": address ?: @"", @"attachment": files}];
 	if (from.length) args[@"from"] = from;
+	// Inline swipe-reply target (message GUID). A tweak older than 0.9.6 ignores the key and sends top-level.
+	if (replyTo.length) args[@"reply_to"] = replyTo;
 	id result = SMSCallSpringBoard(@"sendText", args, SMSSendTimeout);
 	BOOL ok = SMSBoolResult(result);
 	NSMutableDictionary *outcome = [NSMutableDictionary dictionaryWithObject:@(ok) forKey:@"ok"];
 	if ([result isKindOfClass:[NSDictionary class]]) {
-		for (NSString *key in @[@"reason", @"service", @"from"]) {
+		for (NSString *key in @[@"reason", @"service", @"from", @"reply"]) {
 			if ([result[key] isKindOfClass:[NSString class]]) outcome[key] = result[key];
 		}
 	}
 	if (!result) outcome[@"reason"] = @"springboard_unreachable";
 	if (!ok && !outcome[@"reason"]) outcome[@"reason"] = @"unknown";
-	SMSAppLog(@"event=send_text ok=%d reason=%@ service=%@ from_requested=%d from_reported=%d body_length=%lu attachments=%lu", ok, outcome[@"reason"] ?: @"none", outcome[@"service"] ?: @"?", from.length > 0, outcome[@"from"] != nil, (unsigned long)body.length, (unsigned long)files.count);
+	SMSAppLog(@"event=send_text ok=%d reason=%@ service=%@ from_requested=%d from_reported=%d body_length=%lu attachments=%lu reply_requested=%d reply=%@", ok, outcome[@"reason"] ?: @"none", outcome[@"service"] ?: @"?", from.length > 0, outcome[@"from"] != nil, (unsigned long)body.length, (unsigned long)files.count, replyTo.length > 0, outcome[@"reply"] ?: @"none");
 	return outcome;
 }
 
