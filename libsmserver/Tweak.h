@@ -93,13 +93,24 @@
 
 @interface IMChatItem : NSObject
 - (id)_item;
+- (BOOL)isReplyContextPreview;
 @end
 
 @interface IMTranscriptChatItem : IMChatItem
 - (NSString *)guid;
 @end
 
-@interface IMTextMessagePartChatItem : IMTranscriptChatItem
+@class IMMessageItem;
+
+@interface IMMessagePartChatItem : IMTranscriptChatItem
+- (long long)index;
+- (NSRange)messagePartRange;
+- (NSRange)originalMessagePartRange;
+- (NSString *)threadIdentifier;
+- (IMMessageItem *)threadOriginator;
+@end
+
+@interface IMTextMessagePartChatItem : IMMessagePartChatItem
 - (id)_initWithItem:(id)arg1 text:(id)arg2 index:(long long)arg3 messagePartRange:(NSRange)arg4 subject:(id)arg5;
 - (id)_initWithItem:(id)arg1 text:(id)arg2 index:(long long)arg3 messagePartRange:(NSRange)arg4 subject:(id)arg5 isShowingEditHistory:(BOOL)arg6;
 @end
@@ -119,6 +130,8 @@
 @end
 
 @interface IMMessageItem : NSObject
+- (NSString *)guid;
+- (NSString *)threadIdentifier;
 - (NSString *)subject;
 - (NSAttributedString *)body;
 - (id)sender;
@@ -128,6 +141,10 @@
 + (id)instantMessageWithText:(id)arg1 flags:(unsigned long long)arg2;
 + (id)instantMessageWithText:(id)arg1 flags:(unsigned long long)arg2 threadIdentifier:(id)arg3;
 - (NSString *)guid;
+- (NSString *)threadIdentifier;
+- (void)setThreadIdentifier:(NSString *)arg1;
+- (IMMessage *)threadOriginator;
+- (void)setThreadOriginator:(IMMessage *)arg1;
 - (IMMessageItem *)_imMessageItem;
 - (bool)hasInlineAttachments;
 - (NSArray *)inlineAttachmentAttributesArray;

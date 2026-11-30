@@ -56,6 +56,8 @@ struct SendOutcome {
 	let reason: String?
 	let service: String?
 	let from: String?
+	/// What became of a requested inline reply ("threaded", or why it went out top-level); nil when none was requested.
+	var reply: String? = nil
 
 	var isSenderProblem: Bool {
 		return reason?.hasPrefix("sender_") ?? false
@@ -1818,6 +1820,10 @@ class ServerDelegate {
 		let text = ServerDelegate.bodyString(body, "text") ?? ""
 		let subject = ServerDelegate.bodyString(body, "subject") ?? ""
 		let from = (ServerDelegate.bodyString(body, "from") ?? req.query["from"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+		// An inline-reply target never fails a send: a malformed one sends top-level with reply "invalid".
+		let reply_raw = body["reply_to"]
+		let reply_given = reply_raw != nil && !(reply_raw is NSNull)
+		let reply_to = ((reply_raw as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
 		var photos = [String]()
 		if let list = body["photos"] as? [Any] {
@@ -1840,8 +1846,11 @@ class ServerDelegate {
 		if !from.isEmpty {
 			params["from"] = from
 		}
+		if !reply_to.isEmpty {
+			params["reply_to"] = reply_to
+		}
 
-		Const.log("event=message.send chat=\(chat_id) text_len=\(text.count) subject_len=\(subject.count) photos=\(photos.count) files=\(files.count) from_given=\(!from.isEmpty) ip=\(ip)")
+		Const.log("event=message.send chat=\(chat_id) text_len=\(text.count) subject_len=\(subject.count) photos=\(photos.count) files=\(files.count) from_given=\(!from.isEmpty) reply_given=\(reply_given) ip=\(ip)")
 
 		let outcome = ServerDelegate.sendText(params: params, new_files: files)
 		if outcome.isSenderProblem {
@@ -1855,7 +1864,12 @@ class ServerDelegate {
 		}
 		switch outcome.code {
 			case 200:
-				return ["ok": true, "accepted": true, "chat_id": chat_id, "attachments": files.count + photos.count, "from": ServerDelegate.orNull(outcome.from), "service": ServerDelegate.orNull(outcome.service)]
+				var accepted: [String: Any] = ["ok": true, "accepted": true, "chat_id": chat_id, "attachments": files.count + photos.count, "from": ServerDelegate.orNull(outcome.from), "service": ServerDelegate.orNull(outcome.service)]
+				if reply_given {
+					// "threaded", or why the message went out top-level; null when the tweak predates inline replies.
+					accepted["reply"] = reply_to.isEmpty ? "invalid" : ServerDelegate.orNull(outcome.reply)
+				}
+				return accepted
 			case 400:
 				throw APIError.badRequest("Nothing to send")
 			default:
@@ -2087,6 +2101,7 @@ class ServerDelegate {
 		let address: String = params["chat"] as? String ?? ""
 		var subject: String = params["subject"] as? String ?? ""
 		let from: String = (params["from"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+		let reply_to: String = (params["reply_to"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 		var files = new_files
 
 		#if os(iOS)
@@ -2111,17 +2126,18 @@ class ServerDelegate {
 			return SendOutcome(code: 400, reason: nil, service: nil, from: nil)
 		}
 
-		let result = ServerDelegate.sender.sendText(body, subject: subject, toAddress: address, from: from.isEmpty ? nil : from, attachments: files) ?? [AnyHashable: Any]()
+		let result = ServerDelegate.sender.sendText(body, subject: subject, toAddress: address, from: from.isEmpty ? nil : from, attachments: files, replyTo: reply_to.isEmpty ? nil : reply_to) ?? [AnyHashable: Any]()
 		let ok = result["ok"] as? Bool ?? false
 		let outcome = SendOutcome(
 			code: ok ? 200 : 503,
 			reason: ok ? nil : (result["reason"] as? String ?? "unknown"),
 			service: result["service"] as? String,
-			from: result["from"] as? String
+			from: result["from"] as? String,
+			reply: result["reply"] as? String
 		)
 		let code = outcome.isSenderProblem ? 400 : outcome.code
-		Const.log("event=message.send.ipc chat=\(address) ok=\(ok) reason=\(outcome.reason ?? "none") service=\(outcome.service ?? "none") from_given=\(!from.isEmpty) from_reported=\(outcome.from != nil) files=\(files.count)")
-		return SendOutcome(code: code, reason: outcome.reason, service: outcome.service, from: outcome.from)
+		Const.log("event=message.send.ipc chat=\(address) ok=\(ok) reason=\(outcome.reason ?? "none") service=\(outcome.service ?? "none") from_given=\(!from.isEmpty) from_reported=\(outcome.from != nil) files=\(files.count) reply_given=\(!reply_to.isEmpty) reply=\(outcome.reply ?? "none")")
+		return SendOutcome(code: code, reason: outcome.reason, service: outcome.service, from: outcome.from, reply: outcome.reply)
 	}
 
 	static func sendGetRequest(params: [String:String]) -> (Int, String) {
