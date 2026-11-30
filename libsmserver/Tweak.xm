@@ -629,13 +629,24 @@ static id SMSChatItemForGUID(IMChat *chat, NSString *structuredGUID) {
 
 typedef NSString *(*SMSThreadIdentifierForPartFn)(id part);
 
-// The bare 36-character message GUID from "GUID", "p:<n>/GUID" or "bp:GUID".
+// How far back a reply target may sit before the tweak stops looking for it.
+// Loading history is a synchronous call into imagent on SpringBoard's main
+// thread, so it stays bounded; the bot only ever replies to recent messages.
+static NSUInteger const SMSReplyLoadLimit = 100;
+
+// The bare 36-character message GUID from exactly "GUID", "p:<n>/GUID" or "bp:GUID".
 static NSString *SMSBareMessageGUID(id value) {
 	if (![value isKindOfClass:[NSString class]]) return nil;
 	NSString *guid = [(NSString *)value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-	NSRange slash = [guid rangeOfString:@"/" options:NSBackwardsSearch];
-	if (slash.location != NSNotFound) guid = [guid substringFromIndex:slash.location + 1];
-	if ([guid hasPrefix:@"bp:"]) guid = [guid substringFromIndex:3];
+	if ([guid hasPrefix:@"bp:"]) {
+		guid = [guid substringFromIndex:3];
+	} else if ([guid hasPrefix:@"p:"]) {
+		NSRange slash = [guid rangeOfString:@"/"];
+		if (slash.location == NSNotFound || slash.location < 3) return nil;
+		NSString *part = [guid substringWithRange:NSMakeRange(2, slash.location - 2)];
+		if ([part rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location != NSNotFound) return nil;
+		guid = [guid substringFromIndex:slash.location + 1];
+	}
 	if (guid.length != 36 || ![[NSUUID alloc] initWithUUIDString:guid]) return nil;
 	return guid;
 }
@@ -656,7 +667,8 @@ static SMSThreadIdentifierForPartFn SMSThreadIdentifierForPart(void) {
 }
 
 // The message part chat item a reply to `guid` hangs off, or nil. Prefers the
-// text bubble of a message that also carries attachments.
+// text bubble of a message that also carries attachments. Looks at the chat's
+// loaded items first, then loads at most SMSReplyLoadLimit recent messages once.
 static id SMSReplyPartItem(IMChat *chat, NSString *guid) {
 	Class partClass = %c(IMMessagePartChatItem);
 	Class textClass = %c(IMTextMessagePartChatItem);
@@ -665,7 +677,9 @@ static id SMSReplyPartItem(IMChat *chat, NSString *guid) {
 	for (int attempt = 0; attempt < 2; attempt++) {
 		if (attempt > 0) {
 			if (![chat respondsToSelector:@selector(loadMessagesUpToGUID:date:limit:loadImmediately:)]) break;
-			[chat loadMessagesUpToGUID:guid date:nil limit:0 loadImmediately:YES];
+			CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
+			[chat loadMessagesUpToGUID:guid date:nil limit:SMSReplyLoadLimit loadImmediately:YES];
+			SMSLog(@"event=reply_history_loaded limit=%lu elapsed_ms=%.0f", (unsigned long)SMSReplyLoadLimit, (CFAbsoluteTimeGetCurrent() - started) * 1000.0);
 		}
 		id first = nil;
 		for (id item in [chat chatItems]) {
@@ -746,12 +760,16 @@ static NSString *SMSApplyReplyThread(IMChat *chat, IMMessage *message, NSString 
 				joined = YES;
 				originator = [target respondsToSelector:@selector(threadOriginator)] ? [target threadOriginator] : nil;
 			} else {
-				// Part 0, with the range IMCore gives it: the first inline
-				// attachment when there is one, otherwise the whole text.
+				// Without its chat items only a text-only message has a known
+				// part layout: one part, index 0, covering the whole text.
 				IMMessageItem *item = [target respondsToSelector:@selector(_imMessageItem)] ? [target _imMessageItem] : nil;
 				NSUInteger length = [item respondsToSelector:@selector(body)] ? item.body.length : 0;
-				NSUInteger attachments = [target respondsToSelector:@selector(inlineAttachmentAttributesArray)] ? [target inlineAttachmentAttributesArray].count : 0;
-				if (attachments > 0) length = 1;
+				BOOL attachments = ([target respondsToSelector:@selector(hasInlineAttachments)] && [target hasInlineAttachments]) ||
+					([target respondsToSelector:@selector(inlineAttachmentAttributesArray)] && [target inlineAttachmentAttributesArray].count > 0);
+				if (attachments || !length) {
+					SMSLog(@"event=reply_skipped reason=part_layout_unknown attachments=%d length=%lu", attachments, (unsigned long)length);
+					return @"unresolved";
+				}
 				identifier = [NSString stringWithFormat:@"r:0:0:%lu:%@", (unsigned long)length, guid];
 				originator = target;
 			}
@@ -775,6 +793,15 @@ static NSString *SMSApplyReplyThread(IMChat *chat, IMMessage *message, NSString 
 	}
 	SMSLog(@"event=reply_threaded source=%@ joined_thread=%d originator=%d thread=%@", source, joined, originator != nil, identifier);
 	return @"threaded";
+}
+
+// Inline replies are an iMessage feature: an SMS goes out top-level.
+static NSString *SMSApplyReplyThreadOnService(IMChat *chat, IMMessage *message, NSString *replyTo, NSString *service) {
+	if (![service isEqualToString:@"iMessage"]) {
+		SMSLog(@"event=reply_skipped reason=not_imessage service=%@", service ?: @"none");
+		return @"unsupported";
+	}
+	return SMSApplyReplyThread(chat, message, replyTo);
 }
 
 static NSDictionary *SMSWithReplyStatus(NSDictionary *result, NSString *replyStatus) {
@@ -1084,7 +1111,7 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
 				SMSLog(@"event=send_text_failed reason=message_from_composition_nil");
 				return SMSSendResult(NO, @"compose_failed", nil, nil);
 			}
-			NSString *replyStatus = replyTo.length ? SMSApplyReplyThread(chat, message, replyTo) : nil;
+			NSString *replyStatus = replyTo.length ? SMSApplyReplyThreadOnService(chat, message, replyTo, service) : nil;
 			Class serviceClass = %c(IMServiceImpl);
 			id smsService = [serviceClass respondsToSelector:@selector(smsService)] ? [serviceClass smsService] : nil;
 			if ([service isEqualToString:@"SMS"] && smsService && [conversation respondsToSelector:@selector(sendMessage:onService:newComposition:)]) {
@@ -1109,7 +1136,7 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
 				SMSLog(@"event=send_text_failed reason=instant_message_nil");
 				return SMSSendResult(NO, @"compose_failed", nil, nil);
 			}
-			NSString *replyStatus = replyTo.length ? SMSApplyReplyThread(chat, message, replyTo) : nil;
+			NSString *replyStatus = replyTo.length ? SMSApplyReplyThreadOnService(chat, message, replyTo, service) : nil;
 			[chat sendMessage:message];
 			NSString *sentFrom = SMSSentFromAddress(chat, message);
 			SMSLog(@"event=send_text_dispatched path=imchat from=%@ reply=%@ guid=%@", sentFrom.length ? SMSAddressType(sentFrom) : @"unknown", replyStatus ?: @"none", [message guid]);

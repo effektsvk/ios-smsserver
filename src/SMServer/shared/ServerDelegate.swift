@@ -1820,7 +1820,10 @@ class ServerDelegate {
 		let text = ServerDelegate.bodyString(body, "text") ?? ""
 		let subject = ServerDelegate.bodyString(body, "subject") ?? ""
 		let from = (ServerDelegate.bodyString(body, "from") ?? req.query["from"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-		let reply_to = (ServerDelegate.bodyString(body, "reply_to") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+		// An inline-reply target never fails a send: a malformed one sends top-level with reply "invalid".
+		let reply_raw = body["reply_to"]
+		let reply_given = reply_raw != nil && !(reply_raw is NSNull)
+		let reply_to = ((reply_raw as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
 		var photos = [String]()
 		if let list = body["photos"] as? [Any] {
@@ -1847,7 +1850,7 @@ class ServerDelegate {
 			params["reply_to"] = reply_to
 		}
 
-		Const.log("event=message.send chat=\(chat_id) text_len=\(text.count) subject_len=\(subject.count) photos=\(photos.count) files=\(files.count) from_given=\(!from.isEmpty) reply_given=\(!reply_to.isEmpty) ip=\(ip)")
+		Const.log("event=message.send chat=\(chat_id) text_len=\(text.count) subject_len=\(subject.count) photos=\(photos.count) files=\(files.count) from_given=\(!from.isEmpty) reply_given=\(reply_given) ip=\(ip)")
 
 		let outcome = ServerDelegate.sendText(params: params, new_files: files)
 		if outcome.isSenderProblem {
@@ -1862,9 +1865,9 @@ class ServerDelegate {
 		switch outcome.code {
 			case 200:
 				var accepted: [String: Any] = ["ok": true, "accepted": true, "chat_id": chat_id, "attachments": files.count + photos.count, "from": ServerDelegate.orNull(outcome.from), "service": ServerDelegate.orNull(outcome.service)]
-				if !reply_to.isEmpty {
+				if reply_given {
 					// "threaded", or why the message went out top-level; null when the tweak predates inline replies.
-					accepted["reply"] = ServerDelegate.orNull(outcome.reply)
+					accepted["reply"] = reply_to.isEmpty ? "invalid" : ServerDelegate.orNull(outcome.reply)
 				}
 				return accepted
 			case 400:
