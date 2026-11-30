@@ -627,6 +627,8 @@ static id SMSChatItemForGUID(IMChat *chat, NSString *structuredGUID) {
 // Nothing here may fail a send: every outcome other than "threaded" leaves the
 // message a plain top-level send, and the reason is reported back.
 
+// Returns +0: the iOS 16.7 implementation tail-calls objc_autoreleaseReturnValue
+// (checked in the phone's dyld cache), which matches ARC's default for this type.
 typedef NSString *(*SMSThreadIdentifierForPartFn)(id part);
 
 // How far back a reply target may sit before the tweak stops looking for it.
@@ -644,7 +646,7 @@ static NSString *SMSBareMessageGUID(id value) {
 		NSRange slash = [guid rangeOfString:@"/"];
 		if (slash.location == NSNotFound || slash.location < 3) return nil;
 		NSString *part = [guid substringWithRange:NSMakeRange(2, slash.location - 2)];
-		if ([part rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location != NSNotFound) return nil;
+		if ([part rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet]].location != NSNotFound) return nil;
 		guid = [guid substringFromIndex:slash.location + 1];
 	}
 	if (guid.length != 36 || ![[NSUUID alloc] initWithUUIDString:guid]) return nil;
@@ -666,14 +668,17 @@ static SMSThreadIdentifierForPartFn SMSThreadIdentifierForPart(void) {
 	return fn;
 }
 
-// The message part chat item a reply to `guid` hangs off, or nil. Prefers the
-// text bubble of a message that also carries attachments. Looks at the chat's
-// loaded items first, then loads at most SMSReplyLoadLimit recent messages once.
-static id SMSReplyPartItem(IMChat *chat, NSString *guid) {
+// The message part chat item a reply to `guid` hangs off, or nil: a "p:<n>/GUID"
+// bubble or a "bp:GUID" plugin bubble (rich links), never the quoted preview of
+// it that a later reply carries. Prefers the text bubble of a message that also
+// carries attachments. Looks at the chat's loaded items first, then loads at
+// most SMSReplyLoadLimit recent messages once.
+static IMMessagePartChatItem *SMSReplyPartItem(IMChat *chat, NSString *guid) {
 	Class partClass = %c(IMMessagePartChatItem);
 	Class textClass = %c(IMTextMessagePartChatItem);
 	if (!partClass || ![chat respondsToSelector:@selector(chatItems)]) return nil;
 	NSString *suffix = [@"/" stringByAppendingString:guid];
+	NSString *pluginGUID = [@"bp:" stringByAppendingString:guid];
 	for (int attempt = 0; attempt < 2; attempt++) {
 		if (attempt > 0) {
 			if (![chat respondsToSelector:@selector(loadMessagesUpToGUID:date:limit:loadImmediately:)]) break;
@@ -681,11 +686,12 @@ static id SMSReplyPartItem(IMChat *chat, NSString *guid) {
 			[chat loadMessagesUpToGUID:guid date:nil limit:SMSReplyLoadLimit loadImmediately:YES];
 			SMSLog(@"event=reply_history_loaded limit=%lu elapsed_ms=%.0f", (unsigned long)SMSReplyLoadLimit, (CFAbsoluteTimeGetCurrent() - started) * 1000.0);
 		}
-		id first = nil;
+		IMMessagePartChatItem *first = nil;
 		for (id item in [chat chatItems]) {
 			if (![item isKindOfClass:partClass] || ![item respondsToSelector:@selector(guid)]) continue;
+			if ([item respondsToSelector:@selector(isReplyContextPreview)] && [item isReplyContextPreview]) continue;
 			NSString *itemGUID = [item guid];
-			if (![itemGUID isKindOfClass:[NSString class]] || ![itemGUID hasSuffix:suffix]) continue;
+			if (![itemGUID isKindOfClass:[NSString class]] || !([itemGUID hasSuffix:suffix] || [itemGUID isEqualToString:pluginGUID])) continue;
 			if (textClass && [item isKindOfClass:textClass]) return item;
 			if (!first) first = item;
 		}
@@ -720,8 +726,9 @@ static NSString *SMSApplyReplyThread(IMChat *chat, IMMessage *message, NSString 
 	IMMessage *originator = nil;
 	NSString *source = nil;
 	BOOL joined = NO;
+	BOOL canLookUp = [chat respondsToSelector:@selector(messageForGUID:)];
 	@try {
-		id part = SMSReplyPartItem(chat, guid);
+		IMMessagePartChatItem *part = SMSReplyPartItem(chat, guid);
 		if (part) {
 			source = @"chat_item";
 			NSString *existing = [part respondsToSelector:@selector(threadIdentifier)] ? [part threadIdentifier] : nil;
@@ -730,25 +737,23 @@ static NSString *SMSApplyReplyThread(IMChat *chat, IMMessage *message, NSString 
 				joined = YES;
 				IMMessageItem *root = [part respondsToSelector:@selector(threadOriginator)] ? [part threadOriginator] : nil;
 				NSString *rootGUID = [root respondsToSelector:@selector(guid)] ? [root guid] : nil;
-				if ([rootGUID isKindOfClass:[NSString class]] && rootGUID.length) originator = [chat messageForGUID:rootGUID];
+				if ([rootGUID isKindOfClass:[NSString class]] && rootGUID.length && canLookUp) originator = [chat messageForGUID:rootGUID];
 			} else {
 				SMSThreadIdentifierForPartFn create = SMSThreadIdentifierForPart();
 				identifier = create ? create(part) : nil;
 				if (!SMSIsThreadIdentifier(identifier)) {
 					long long index = [part respondsToSelector:@selector(index)] ? [part index] : 0;
 					NSRange range = NSMakeRange(0, 0);
-					if ([part respondsToSelector:@selector(originalMessagePartRange)]) {
-						range = [part originalMessagePartRange];
-					} else if ([part respondsToSelector:@selector(messagePartRange)]) {
-						range = [part messagePartRange];
-					}
+					if ([part respondsToSelector:@selector(originalMessagePartRange)]) range = [part originalMessagePartRange];
+					if (range.location == NSNotFound && [part respondsToSelector:@selector(messagePartRange)]) range = [part messagePartRange];
+					if (range.location == NSNotFound) range = NSMakeRange(0, 0);
 					identifier = [NSString stringWithFormat:@"r:%lld:%lu:%lu:%@", MAX(index, 0LL), (unsigned long)range.location, (unsigned long)range.length, guid];
 					source = @"chat_item_formatted";
 				}
-				originator = [chat messageForGUID:guid];
+				if (canLookUp) originator = [chat messageForGUID:guid];
 			}
 		} else {
-			IMMessage *target = [chat respondsToSelector:@selector(messageForGUID:)] ? [chat messageForGUID:guid] : nil;
+			IMMessage *target = canLookUp ? [chat messageForGUID:guid] : nil;
 			if (!target) {
 				SMSLog(@"event=reply_skipped reason=target_not_found");
 				return @"unresolved";
@@ -777,6 +782,11 @@ static NSString *SMSApplyReplyThread(IMChat *chat, IMMessage *message, NSString 
 		if (!SMSIsThreadIdentifier(identifier)) {
 			SMSLog(@"event=reply_skipped reason=no_thread_identifier source=%@", source);
 			return @"unresolved";
+		}
+		// Joining a thread whose root isn't loaded: the identifier itself names the root.
+		if (joined && !originator && canLookUp) {
+			NSString *rootGUID = SMSBareMessageGUID([[identifier componentsSeparatedByString:@":"] lastObject]);
+			if (rootGUID) originator = [chat messageForGUID:rootGUID];
 		}
 		[message setThreadIdentifier:identifier];
 		if (originator && [message respondsToSelector:@selector(setThreadOriginator:)]) [message setThreadOriginator:originator];

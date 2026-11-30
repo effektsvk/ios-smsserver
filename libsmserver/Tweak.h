@@ -93,6 +93,7 @@
 
 @interface IMChatItem : NSObject
 - (id)_item;
+- (BOOL)isReplyContextPreview;
 @end
 
 @interface IMTranscriptChatItem : IMChatItem
