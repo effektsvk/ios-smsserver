@@ -31,10 +31,9 @@ jobs:
 
       - name: Install dependencies
         run: |
-          if [ "${{ inputs.target }}" = "tweak" ]; then
-            brew install ldid
-          else
-            brew install ldid cocoapods
+          brew install ldid
+          if [ "${{ inputs.target }}" != "tweak" ]; then
+            command -v pod >/dev/null 2>&1 || brew install cocoapods
           fi
           git clone --quiet --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
 

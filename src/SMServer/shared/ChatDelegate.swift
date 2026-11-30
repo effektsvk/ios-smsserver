@@ -53,11 +53,13 @@ final class ChatDelegate {
 
 	private let message_columns_lock = NSLock()
 	private var optional_message_columns: [String]? = nil
+	private var optional_message_columns_retry_after: Date? = nil
 
 	final func optionalMessageColumns(db: OpaquePointer?) -> [String] {
 		message_columns_lock.lock()
 		defer { message_columns_lock.unlock() }
 		if let cached = optional_message_columns { return cached }
+		if let retryAfter = optional_message_columns_retry_after, Date() < retryAfter { return [] }
 		guard db != nil else {
 			Const.log("event=message_columns_failed reason=nil_db", warning: true)
 			return []
@@ -99,6 +101,7 @@ final class ChatDelegate {
 		}
 
 		guard last_status == SQLITE_DONE, !names.isEmpty else {
+			optional_message_columns_retry_after = Date().addingTimeInterval(30)
 			Const.log("event=message_columns_failed status=\(last_status) total=\(names.count)", warning: true)
 			return []
 		}
@@ -106,6 +109,7 @@ final class ChatDelegate {
 		let candidates = ["destination_caller_id", "thread_originator_guid"]
 		let columns = candidates.filter { names.contains($0) }.map { "m.\($0)" }
 		optional_message_columns = columns
+		optional_message_columns_retry_after = nil
 		Const.log("event=message_columns destination_caller_id=\(names.contains("destination_caller_id")) thread_originator_guid=\(names.contains("thread_originator_guid")) total=\(names.count)")
 		return columns
 	}
@@ -1194,11 +1198,12 @@ final class ChatDelegate {
 		if db == nil || contact_db == nil { return [String:String]() }
 
 		var text_array: [[String:Any]] = [[String:Any]]()
+		let extra_columns = optionalMessageColumns(db: db)
 
 		for _ in 0..<10 {
 			text_array = selectFromSql(
 				db: db,
-				columns: ["m.ROWID", "m.guid", "m.text", "m.attributedBody", "m.subject", "m.is_from_me", "m.date", "m.date_read", "m.service", "m.cache_has_attachments", "m.handle_id", "m.balloon_bundle_id", "m.associated_message_guid", "m.associated_message_type", "h.id", "c.chat_identifier", "c.room_name"] + optionalMessageColumns(db: db),
+				columns: ["m.ROWID", "m.guid", "m.text", "m.attributedBody", "m.subject", "m.is_from_me", "m.date", "m.date_read", "m.service", "m.cache_has_attachments", "m.handle_id", "m.balloon_bundle_id", "m.associated_message_guid", "m.associated_message_type", "h.id", "c.chat_identifier", "c.room_name"] + extra_columns,
 				table: "message m",
 				condition: "left join handle h on h.ROWID = m.handle_id inner join chat_message_join j on j.message_id = m.ROWID inner join chat c on j.chat_id = c.ROWID where m.guid is ?",
 				args: [guid],
