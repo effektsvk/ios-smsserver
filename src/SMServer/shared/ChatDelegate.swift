@@ -52,29 +52,65 @@ final class ChatDelegate {
 	}
 
 	private let message_columns_lock = NSLock()
-	private var receiving_address_columns: [String]? = nil
+	private var optional_message_columns: [String]? = nil
+	private var optional_message_columns_retry_after: Date? = nil
 
-	final func receivingAddressColumns(db: OpaquePointer?) -> [String] {
+	final func optionalMessageColumns(db: OpaquePointer?) -> [String] {
 		message_columns_lock.lock()
 		defer { message_columns_lock.unlock() }
-		if let cached = receiving_address_columns { return cached }
-
-		var statement: OpaquePointer?
-		guard db != nil, sqlite3_prepare_v2(db, "PRAGMA table_info(message);", -1, &statement, nil) == SQLITE_OK else {
-			Const.log("event=message_columns_failed column=destination_caller_id", warning: true)
+		if let cached = optional_message_columns { return cached }
+		if let retryAfter = optional_message_columns_retry_after, Date() < retryAfter { return [] }
+		guard db != nil else {
+			Const.log("event=message_columns_failed reason=nil_db", warning: true)
 			return []
 		}
-		var names = Set<String>()
-		while sqlite3_step(statement) == SQLITE_ROW {
-			if let name = sqlite3_column_text(statement, 1) {
-				names.insert(String(cString: name))
-			}
-		}
-		sqlite3_finalize(statement)
 
-		let columns = names.contains("destination_caller_id") ? ["m.destination_caller_id"] : []
-		receiving_address_columns = columns
-		Const.log("event=message_columns destination_caller_id=\(!columns.isEmpty) total=\(names.count)")
+		var names = Set<String>()
+		var last_status: Int32 = SQLITE_ERROR
+		for attempt in 0..<2 {
+			var statement: OpaquePointer?
+			let prep = sqlite3_prepare_v2(db, "PRAGMA table_info(message);", -1, &statement, nil)
+			if prep != SQLITE_OK {
+				last_status = prep
+				if prep == SQLITE_BUSY && attempt == 0 {
+					usleep(useconds_t(50000))
+					continue
+				}
+				break
+			}
+
+			names.removeAll(keepingCapacity: true)
+			var step_result = sqlite3_step(statement)
+			while step_result == SQLITE_ROW {
+				if let name = sqlite3_column_text(statement, 1) {
+					names.insert(String(cString: name))
+				}
+				step_result = sqlite3_step(statement)
+			}
+			sqlite3_finalize(statement)
+			last_status = step_result
+
+			if step_result == SQLITE_DONE && !names.isEmpty {
+				break
+			}
+			if step_result == SQLITE_BUSY && attempt == 0 {
+				usleep(useconds_t(50000))
+				continue
+			}
+			break
+		}
+
+		guard last_status == SQLITE_DONE, !names.isEmpty else {
+			optional_message_columns_retry_after = Date().addingTimeInterval(30)
+			Const.log("event=message_columns_failed status=\(last_status) total=\(names.count)", warning: true)
+			return []
+		}
+
+		let candidates = ["destination_caller_id", "thread_originator_guid"]
+		let columns = candidates.filter { names.contains($0) }.map { "m.\($0)" }
+		optional_message_columns = columns
+		optional_message_columns_retry_after = nil
+		Const.log("event=message_columns destination_caller_id=\(names.contains("destination_caller_id")) thread_originator_guid=\(names.contains("thread_originator_guid")) total=\(names.count)")
 		return columns
 	}
 
@@ -272,6 +308,11 @@ final class ChatDelegate {
 
 			if let local = texts[i]["destination_caller_id"] as? String, local.isEmpty {
 				texts[i]["destination_caller_id"] = NSNull()
+			}
+
+			if let thread_originator = texts[i]["thread_originator_guid"] as? String {
+				let trimmed = thread_originator.trimmingCharacters(in: .whitespacesAndNewlines)
+				texts[i]["thread_originator_guid"] = trimmed.isEmpty ? NSNull() : trimmed
 			}
 
 			texts[i]["is_group"] = is_group
@@ -530,7 +571,7 @@ final class ChatDelegate {
 
 		var messages: [[String:Any]] = selectFromSql(
 			db: db,
-			columns: ["m.ROWID", "m.guid", "m.text", "m.attributedBody", "m.subject", "m.is_from_me", "m.date", "m.date_read", "m.service", "m.cache_has_attachments", "m.balloon_bundle_id", "m.payload_data", "m.associated_message_guid", "m.associated_message_type", "m.item_type", "m.group_action_type", "m.other_handle", "h.id"] + receivingAddressColumns(db: db),
+			columns: ["m.ROWID", "m.guid", "m.text", "m.attributedBody", "m.subject", "m.is_from_me", "m.date", "m.date_read", "m.service", "m.cache_has_attachments", "m.balloon_bundle_id", "m.payload_data", "m.associated_message_guid", "m.associated_message_type", "m.item_type", "m.group_action_type", "m.other_handle", "h.id"] + optionalMessageColumns(db: db),
 			table: "message m",
 			condition: "left join handle h on h.ROWID = m.handle_id where m.ROWID in (select message_id from chat_message_join where chat_id in (select ROWID from chat where chat_identifier is \(fixed_num)\(from_string))) order by m.date desc",
 			args: num.split(separator: ",").map({String($0)}),
@@ -948,7 +989,7 @@ final class ChatDelegate {
 
 		var return_texts = [String:[[String:Any]]]()
 
-		var texts: [[String:Any]] = selectFromSql(db: db, columns: ["c.chat_identifier", "c.display_name", "m.ROWID", "m.text", "m.attributedBody", "m.service", "m.date", "m.cache_has_attachments"], table: "message m", condition: "inner join chat_message_join j on j.message_id = m.ROWID inner join chat c on j.chat_id = c.ROWID WHERE m.text like ? escape '\\' or (m.text is null and instr(m.attributedBody, cast(? as blob)) > 0) order by m.date desc", args: ["%\(upperTerm)%", term], split_ids: true)
+		var texts: [[String:Any]] = selectFromSql(db: db, columns: ["c.chat_identifier", "c.display_name", "m.ROWID", "m.text", "m.attributedBody", "m.service", "m.date", "m.cache_has_attachments"] + optionalMessageColumns(db: db), table: "message m", condition: "inner join chat_message_join j on j.message_id = m.ROWID inner join chat c on j.chat_id = c.ROWID WHERE m.text like ? escape '\\' or (m.text is null and instr(m.attributedBody, cast(? as blob)) > 0) order by m.date desc", args: ["%\(upperTerm)%", term], split_ids: true)
 
 		/// If case sensitive, remove those who don't exactly match. sqlite select is hardcoded case insensitive
 		if case_sensitive {
@@ -1157,11 +1198,12 @@ final class ChatDelegate {
 		if db == nil || contact_db == nil { return [String:String]() }
 
 		var text_array: [[String:Any]] = [[String:Any]]()
+		let extra_columns = optionalMessageColumns(db: db)
 
 		for _ in 0..<10 {
 			text_array = selectFromSql(
 				db: db,
-				columns: ["m.ROWID", "m.guid", "m.text", "m.attributedBody", "m.subject", "m.is_from_me", "m.date", "m.date_read", "m.service", "m.cache_has_attachments", "m.handle_id", "m.balloon_bundle_id", "m.associated_message_guid", "m.associated_message_type", "h.id", "c.chat_identifier", "c.room_name"] + receivingAddressColumns(db: db),
+				columns: ["m.ROWID", "m.guid", "m.text", "m.attributedBody", "m.subject", "m.is_from_me", "m.date", "m.date_read", "m.service", "m.cache_has_attachments", "m.handle_id", "m.balloon_bundle_id", "m.associated_message_guid", "m.associated_message_type", "h.id", "c.chat_identifier", "c.room_name"] + extra_columns,
 				table: "message m",
 				condition: "left join handle h on h.ROWID = m.handle_id inner join chat_message_join j on j.message_id = m.ROWID inner join chat c on j.chat_id = c.ROWID where m.guid is ?",
 				args: [guid],

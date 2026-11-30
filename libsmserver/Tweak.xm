@@ -41,7 +41,7 @@ static NSString *const SMSIDStatusService = @"com.apple.madrid";
 static NSString *const SMSIDStatusListener = @"SMServer-IDStatusQuery";
 static unsigned long long const SMSModernCapabilities = 4485895ULL;
 static unsigned int const SMSLegacyCapabilities = 17159;
-static NSString *const SMSTweakVersion = @"0.9.3";
+static NSString *const SMSTweakVersion = @"0.9.4";
 static BOOL SMSInSpringBoard = NO;
 
 static id SMSRunOnMain(NSString *label, id (^block)(void)) {
@@ -319,12 +319,44 @@ static BOOL SMSChatIsGroup(IMChat *chat) {
 
 // On iOS 16 IMCore only sends typing indicators for 1:1 chats (chatStyle 45,
 // per -[IMChat _chatStyleSupportsTypingAndCancelTypingIndicators]); Apple
-// added group typing in iOS 26. Groups and SMS chats can never carry typing.
+// added group typing in iOS 26. Since 0.9.4 the tweak forces that gate open
+// (see SMSInstallForcedTypingGate in the %ctor): both this check and IMCore's
+// internal send path call the method through objc_msgSend, so a swapped IMP
+// makes group chats pass too. If Apple's pipeline drops the message anyway,
+// nothing is lost; the tweak logs every call. SMS chats are still excluded by
+// the separate iMessage-service check.
 static BOOL SMSChatSupportsTypingIndicator(IMChat *chat) {
 	SEL supports = sel_registerName("_chatStyleSupportsTypingAndCancelTypingIndicators");
 	if ([chat respondsToSelector:supports]) return ((BOOL (*)(id, SEL))objc_msgSend)(chat, supports);
 	if ([chat respondsToSelector:@selector(chatStyle)]) return (long)[chat chatStyle] == 45;
 	return NO;
+}
+
+// The forced typing gate: replaces -[IMChat _chatStyleSupportsTypingAndCancelTypingIndicators]'s
+// IMP so it answers YES for every chat. The iOS 16.7 disassembly (compose.txt,
+// 0x1a162fd90) shows IMCore's compose path calls it via objc_msgSend, so the
+// " => Not sending start typing message, the chat style does not support it"
+// drop is bypassed for groups as well.
+static IMP SMSTypingGateOriginal = NULL;
+
+static BOOL SMSForcedTypingGate(id self, SEL _cmd) {
+	BOOL original = SMSTypingGateOriginal ? ((BOOL (*)(id, SEL))SMSTypingGateOriginal)(self, _cmd) : NO;
+	long style = [self respondsToSelector:@selector(chatStyle)] ? (long)[self chatStyle] : -1;
+	SMSLog(@"event=typing_gate_forced style=%ld original=%d", style, original);
+	return YES;
+}
+
+static void SMSInstallForcedTypingGate(void) {
+	Class chatClass = objc_getClass("IMChat");
+	SEL gate = sel_registerName("_chatStyleSupportsTypingAndCancelTypingIndicators");
+	Method method = chatClass ? class_getInstanceMethod(chatClass, gate) : NULL;
+	if (!method) {
+		SMSLog(@"event=typing_gate_hook_failed reason=missing_method class_present=%d", chatClass != nil);
+		return;
+	}
+	SMSTypingGateOriginal = method_getImplementation(method);
+	method_setImplementation(method, (IMP)SMSForcedTypingGate);
+	SMSLog(@"event=typing_gate_hooked");
 }
 
 
@@ -1165,6 +1197,7 @@ static void SMSNoteTyping(IMMessageItem *item, BOOL typing) {
 		dlopen("/System/Library/PrivateFrameworks/IMCore.framework/IMCore", RTLD_LAZY);
 		dlopen("/System/Library/PrivateFrameworks/ChatKit.framework/ChatKit", RTLD_LAZY);
 		dlopen("/System/Library/PrivateFrameworks/IDS.framework/IDS", RTLD_LAZY);
+		SMSInstallForcedTypingGate();
 		Class daemonClass = objc_getClass("IMDaemonController");
 		if (daemonClass && class_getInstanceMethod(daemonClass, @selector(processCapabilities))) {
 			%init(CapabilitiesModern);
