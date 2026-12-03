@@ -119,6 +119,7 @@
 // IMChat(CKMessageAcknowledgment) is a ChatKit category that expects a CKChatItem
 // and throws "unrecognized selector -IMChatItem" when handed an IMCore chat item.
 @interface IMTapback : NSObject
++ (id)tapbackWithAssociatedMessageType:(long long)arg1 messageSummaryInfo:(id)arg2;
 - (id)initWithAssociatedMessageType:(long long)arg1;
 @end
 

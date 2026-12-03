@@ -1242,10 +1242,21 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
 		Class senderClass = %c(IMTapbackSender);
 		Class partClass = %c(IMMessagePartChatItem);
 		if (tapbackClass && senderClass && partClass && [item isKindOfClass:partClass]) {
-			IMTapback *descriptor = [[tapbackClass alloc] initWithAssociatedMessageType:tapback];
-			IMTapbackSender *sender = descriptor ? [[senderClass alloc] initWithTapback:descriptor chat:chat messagePartChatItem:item] : nil;
+			// IMTapback itself is abstract on iOS 16 (its init returns nil): the factory picks the
+			// subclass, IMClassicTapback for the six classic types (2000-2005, removals 3000-3005).
+			IMTapback *descriptor = nil;
+			if ([tapbackClass respondsToSelector:@selector(tapbackWithAssociatedMessageType:messageSummaryInfo:)]) {
+				descriptor = [tapbackClass tapbackWithAssociatedMessageType:tapback messageSummaryInfo:nil];
+			}
+			Class classicClass = %c(IMClassicTapback);
+			if (!descriptor && classicClass) descriptor = [[classicClass alloc] initWithAssociatedMessageType:tapback];
+			if (!descriptor) {
+				SMSLog(@"event=tapback_failed reason=descriptor_init tapback=%lld", tapback);
+				return @NO;
+			}
+			IMTapbackSender *sender = [[senderClass alloc] initWithTapback:descriptor chat:chat messagePartChatItem:item];
 			if (!sender) {
-				SMSLog(@"event=tapback_failed reason=sender_init tapback=%lld", tapback);
+				SMSLog(@"event=tapback_failed reason=sender_init tapback=%lld descriptor=%@ item=%@", tapback, NSStringFromClass([descriptor class]), NSStringFromClass([item class]));
 				return @NO;
 			}
 			[sender send];
