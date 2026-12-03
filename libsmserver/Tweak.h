@@ -115,6 +115,18 @@
 - (id)_initWithItem:(id)arg1 text:(id)arg2 index:(long long)arg3 messagePartRange:(NSRange)arg4 subject:(id)arg5 isShowingEditHistory:(BOOL)arg6;
 @end
 
+// iOS 16 IMCore (IMSharedUtilities / IMCore): the tapback path Messages itself uses.
+// IMChat(CKMessageAcknowledgment) is a ChatKit category that expects a CKChatItem
+// and throws "unrecognized selector -IMChatItem" when handed an IMCore chat item.
+@interface IMTapback : NSObject
+- (id)initWithAssociatedMessageType:(long long)arg1;
+@end
+
+@interface IMTapbackSender : NSObject
+- (id)initWithTapback:(id)arg1 chat:(id)arg2 messagePartChatItem:(id)arg3;
+- (void)send;
+@end
+
 @interface IMChatRegistry : NSObject
 + (id)sharedInstance;
 - (id)chatForIMHandle:(id)arg1;

@@ -1236,6 +1236,22 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
 		if (!chat) return @NO;
 		id item = SMSChatItemForGUID(chat, guid);
 		if (!item) return @NO;
+		// iOS 16+: IMTapbackSender, the sender Messages uses. It takes the IMCore part
+		// chat item directly; the ChatKit acknowledgment category below crashes on one.
+		Class tapbackClass = %c(IMTapback);
+		Class senderClass = %c(IMTapbackSender);
+		Class partClass = %c(IMMessagePartChatItem);
+		if (tapbackClass && senderClass && partClass && [item isKindOfClass:partClass]) {
+			IMTapback *descriptor = [[tapbackClass alloc] initWithAssociatedMessageType:tapback];
+			IMTapbackSender *sender = descriptor ? [[senderClass alloc] initWithTapback:descriptor chat:chat messagePartChatItem:item] : nil;
+			if (!sender) {
+				SMSLog(@"event=tapback_failed reason=sender_init tapback=%lld", tapback);
+				return @NO;
+			}
+			[sender send];
+			SMSLog(@"event=tapback_sent tapback=%lld source=tapback_sender", tapback);
+			return @YES;
+		}
 		if ([chat respondsToSelector:@selector(sendMessageAcknowledgment:forChatItem:withAssociatedMessageInfo:)] || [chat respondsToSelector:@selector(sendMessageAcknowledgment:forChatItem:withMessageSummaryInfo:)]) {
 			IMMessageItem *messageItem = [item respondsToSelector:@selector(_item)] ? [item _item] : nil;
 			NSString *summary = [messageItem respondsToSelector:@selector(body)] ? [[messageItem body] string] : @"";
@@ -1251,7 +1267,7 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
 			SMSLog(@"event=tapback_unsupported");
 			return @NO;
 		}
-		SMSLog(@"event=tapback_sent tapback=%lld", tapback);
+		SMSLog(@"event=tapback_sent tapback=%lld source=acknowledgment", tapback);
 		return @YES;
 	});
 	if (result.boolValue) SMSEmitEvent(@"handleSentTapback", @{@"tapback": @(tapback), @"guid": guid});
